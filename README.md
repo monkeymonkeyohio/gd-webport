@@ -1,5 +1,8 @@
 # Geometry Dash Webport + Boomlings Proxy 
 >I've Fixed Online Levels Once Again
+PROOF:
+<img width="1535" height="742" alt="image" src="https://github.com/user-attachments/assets/db219965-09dc-4192-8fa5-1b8843e62419" />
+
 
 A web port of Geometry Dash powered by a **Cloudflare Worker** and a **local Node.js + ngrok residential relay**. Routing Boomlings API requests through a home IP bypasses browser CORS restrictions and prevents datacenter IP bans (`403` / `1015`) while caching responses in ur cloudflare worker.
 
