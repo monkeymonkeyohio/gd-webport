@@ -2,12 +2,10 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    // Ignore browser favicon requests
     if (url.pathname === "/favicon.ico") {
       return new Response(null, { status: 204 });
     }
 
-    // 1. Handle CORS Preflight
     if (request.method === "OPTIONS") {
       return new Response(null, {
         headers: {
@@ -19,16 +17,11 @@ export default {
       });
     }
 
-    // 2. Extract and decode target URL safely
     let target = url.searchParams.get("url") || url.searchParams.get("quest");
-
     if (!target) {
       let pathOnly = request.url.slice(url.origin.length + 1);
       pathOnly = pathOnly.replace(/^(https?:)\/([^/])/i, "$1//$2");
-      try {
-        pathOnly = decodeURIComponent(pathOnly);
-      } catch {}
-
+      try { pathOnly = decodeURIComponent(pathOnly); } catch {}
       if (pathOnly.startsWith("http://") || pathOnly.startsWith("https://")) {
         target = pathOnly;
       }
@@ -41,62 +34,123 @@ export default {
       });
     }
 
-    // Force HTTPS + www. for Boomlings
-    const gdHost = "www.boomlings" + ".com";
-    target = target.replace(
-      /^https?:\/\/(www\.)?boomlings\.com/i,
-      "https://" + gdHost
-    );
+    const gdHost = ["www.", "boomlings", ".com"].join("");
+    target = target.replace(/^https?:\/\/(www\.)?boomlings\.com/i, "https://" + gdHost);
 
-    // Route Boomlings requests through your Vercel relay (split to avoid link filters)
-    const relayBase = "YOUR_VERCEL_DEPLOYMENT_LINK" + ".app/api/proxy?url=";
-    let fetchTarget = target;
-    if (target.includes(gdHost)) {
-      fetchTarget = relayBase + encodeURIComponent(target);
-    }
+    // Only route tiny Boomlings PHP API calls through relays; fetch .mp3 songs directly!
+    const isBoomlingsApi = target.includes(gdHost) && !target.endsWith(".mp3");
+    const relays = [
+      "https://" + "ur_primary" + "/?url=",
+      "https://" + "ur_backup" + "/api/proxy?url=",
+      "https://" + "ur_backup_2" + "/api/proxy?url="
+    ];
 
-    // 3. Build clean headers
-    const newHeaders = new Headers();
-    const contentType = request.headers.get("content-type");
-    if (contentType) {
-      newHeaders.set("Content-Type", contentType);
-    }
-    newHeaders.set("Accept", "*/*");
-
-    // 4. Preserve body for POST requests
-    const body =
+    const bodyBytes =
       request.method !== "GET" && request.method !== "HEAD"
         ? await request.arrayBuffer()
-        : undefined;
+        : new ArrayBuffer(0);
 
-    try {
-      const response = await fetch(fetchTarget, {
-        method: request.method,
-        headers: newHeaders,
-        body,
-        redirect: "follow",
-      });
+    // 5-minute edge cache so duplicate burst requests return in ~15ms
+    const hashBuf = await crypto.subtle.digest("SHA-256", bodyBytes);
+    const bodyHash = Array.from(new Uint8Array(hashBuf))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const cacheKey = new Request(
+      "https://gd-cache.internal/" + encodeURIComponent(target) + "?h=" + bodyHash
+    );
 
-      const resBody = await response.arrayBuffer();
-      const resHeaders = new Headers(response.headers);
-
-      resHeaders.delete("content-encoding");
-      resHeaders.delete("content-length");
-
-      resHeaders.set("Access-Control-Allow-Origin", "*");
-      resHeaders.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-      resHeaders.set("Access-Control-Allow-Headers", "*");
-
-      return new Response(resBody, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: resHeaders,
-      });
-    } catch (err) {
-      return new Response("Proxy error: " + err.message, {
-        status: 502,
-        headers: { "Access-Control-Allow-Origin": "*" },
-      });
+    const cache = caches.default;
+    if (isBoomlingsApi) {
+      const cached = await cache.match(cacheKey);
+      if (cached) return cached;
     }
+
+    const newHeaders = new Headers();
+    const contentType = request.headers.get("content-type");
+    if (contentType) newHeaders.set("Content-Type", contentType);
+    newHeaders.set("Accept", "*/*");
+    newHeaders.set("ngrok-skip-browser-warning", "1");
+
+    if (!isBoomlingsApi) {
+      try {
+        const directRes = await fetch(target, {
+          method: request.method,
+          headers: newHeaders,
+          body: bodyBytes.byteLength > 0 ? bodyBytes : undefined,
+          redirect: "follow",
+          signal: AbortSignal.timeout(30000),
+        });
+        const resBody = await directRes.arrayBuffer();
+        const resHeaders = new Headers(directRes.headers);
+        resHeaders.delete("content-encoding");
+        resHeaders.delete("content-length");
+        resHeaders.delete("set-cookie");
+        resHeaders.set("Access-Control-Allow-Origin", "*");
+        resHeaders.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        resHeaders.set("Access-Control-Allow-Headers", "*");
+
+        return new Response(resBody, {
+          status: directRes.status,
+          statusText: directRes.statusText,
+          headers: resHeaders,
+        });
+      } catch (err) {
+        return new Response("Proxy error: " + err.message, {
+          status: 502,
+          headers: { "Access-Control-Allow-Origin": "*" },
+        });
+      }
+    }
+
+    // Try your residential ngrok tunnel FIRST, then fall back to Vercel if your PC is asleep
+    let finalResp = null;
+
+    for (let attempt = 0; attempt < relays.length; attempt++) {
+      const fetchTarget = relays[attempt] + encodeURIComponent(target);
+
+      try {
+        const response = await fetch(fetchTarget, {
+          method: request.method,
+          headers: newHeaders,
+          body: bodyBytes.byteLength > 0 ? bodyBytes : undefined,
+          redirect: "follow",
+          signal: AbortSignal.timeout(6000),
+        });
+
+        const resBody = await response.arrayBuffer();
+        const resHeaders = new Headers(response.headers);
+        resHeaders.delete("content-encoding");
+        resHeaders.delete("content-length");
+        resHeaders.delete("set-cookie");
+        resHeaders.set("Access-Control-Allow-Origin", "*");
+        resHeaders.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        resHeaders.set("Access-Control-Allow-Headers", "*");
+
+        const textPreview = new TextDecoder().decode(resBody).trim();
+        finalResp = new Response(resBody, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: resHeaders,
+        });
+
+        if (response.ok && textPreview !== "-1" && !textPreview.startsWith("<!")) {
+          if (textPreview.length > 5) {
+            const toCache = finalResp.clone();
+            toCache.headers.set("Cache-Control", "public, max-age=300");
+            ctx.waitUntil(cache.put(cacheKey, toCache));
+          }
+          return finalResp;
+        }
+      } catch (err) {
+        if (attempt === relays.length - 1) {
+          return new Response("Proxy error: " + err.message, {
+            status: 502,
+            headers: { "Access-Control-Allow-Origin": "*" },
+          });
+        }
+      }
+    }
+
+    return finalResp;
   },
 };
