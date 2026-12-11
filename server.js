@@ -4,7 +4,19 @@ const { URL } = require("url");
 
 const PORT = 3000;
 
-// Set CORS headers so any browser/webport can connect
+function makeDailyChk() {
+  const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  let rand = "";
+  for (let i = 0; i < 5; i++) rand += chars[Math.floor(Math.random() * chars.length)];
+  const raw = String(Math.floor(10000 + Math.random() * 900000));
+  const key = "59182";
+  let xored = "";
+  for (let i = 0; i < raw.length; i++) {
+    xored += String.fromCharCode(raw.charCodeAt(i) ^ key.charCodeAt(i % key.length));
+  }
+  return encodeURIComponent(rand + Buffer.from(xored, "latin1").toString("base64"));
+}
+
 function setCorsHeaders(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -12,13 +24,19 @@ function setCorsHeaders(res) {
   res.setHeader("Access-Control-Max-Age", "86400");
 }
 
-// Extract the target URL from either /https://... or /?url=https://...
 function getTargetUrl(reqUrl) {
-  if (reqUrl.startsWith("/?url=")) {
-    return decodeURIComponent(reqUrl.slice(6));
+  let cleanUrl = reqUrl;
+  if (cleanUrl.startsWith("/?url=")) {
+    cleanUrl = cleanUrl.slice(6);
+  } else if (cleanUrl.startsWith("/")) {
+    cleanUrl = cleanUrl.slice(1);
   }
-  if (reqUrl.startsWith("/http://") || reqUrl.startsWith("/https://")) {
-    return reqUrl.slice(1);
+  try {
+    cleanUrl = decodeURIComponent(cleanUrl);
+  } catch (e) {}
+
+  if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
+    return cleanUrl;
   }
   return null;
 }
@@ -26,13 +44,11 @@ function getTargetUrl(reqUrl) {
 const server = http.createServer((req, res) => {
   setCorsHeaders(res);
 
-  // Handle browser CORS preflight requests
   if (req.method === "OPTIONS") {
     res.writeHead(204);
     return res.end();
   }
 
-  // Health check endpoint
   if (req.url === "/" || req.url === "/health") {
     res.writeHead(200, { "Content-Type": "text/plain" });
     return res.end("GD Boomlings Proxy is running!");
@@ -41,7 +57,7 @@ const server = http.createServer((req, res) => {
   const targetString = getTargetUrl(req.url);
   if (!targetString) {
     res.writeHead(400, { "Content-Type": "text/plain" });
-    return res.end("Bad Request: Expected /https://boomlings.com... or /?url=...");
+    return res.end("Bad Request");
   }
 
   let parsedUrl;
@@ -49,34 +65,34 @@ const server = http.createServer((req, res) => {
     parsedUrl = new URL(targetString);
   } catch (err) {
     res.writeHead(400, { "Content-Type": "text/plain" });
-    return res.end("Invalid Target URL");
+    return res.end("Invalid URL");
   }
 
-  // Collect incoming POST body
   const bodyChunks = [];
   req.on("data", (chunk) => bodyChunks.push(chunk));
-  req.on("error", (err) => {
-    console.error("[Incoming Request Error]:", err.message);
-    if (!res.headersSent) {
-      res.writeHead(400);
-      res.end("Request stream error");
-    }
-  });
-
   req.on("end", () => {
-    const postData = Buffer.concat(bodyChunks);
+    let postData = Buffer.concat(bodyChunks);
+
+       if (req.method === "POST" && parsedUrl.pathname.includes("getGJDailyLevel")) {
+      let bodyStr = postData.toString("utf8");
+      bodyStr = bodyStr.replace(/binaryVersion=\d+/, "binaryVersion=51");
+      if (!bodyStr.includes("type=2")) {
+        bodyStr = bodyStr.replace(/&?chk=[^&]*/g, "");
+      }
+      postData = Buffer.from(bodyStr, "utf8");
+    }
+
     const client = parsedUrl.protocol === "https:" ? https : http;
 
-    // Clean headers so Boomlings' Cloudflare firewall does not block the request
     const forwardHeaders = {
-      "User-Agent": "", // MUST be empty for Boomlings
+      "User-Agent": "",
       "Host": parsedUrl.host,
       "Accept": "*/*",
       "Connection": "close"
     };
 
     if (req.method === "POST") {
-      forwardHeaders["Content-Type"] = req.headers["content-type"] || "application/x-www-form-urlencoded";
+      forwardHeaders["Content-Type"] = "application/x-www-form-urlencoded";
       forwardHeaders["Content-Length"] = postData.length;
     }
 
@@ -86,49 +102,42 @@ const server = http.createServer((req, res) => {
       path: parsedUrl.pathname + parsedUrl.search,
       method: req.method,
       headers: forwardHeaders,
-      timeout: 15000 // 15-second timeout prevents hanging connections
+      timeout: 15000
     };
 
     const proxyReq = client.request(options, (proxyRes) => {
-      console.log(`[${new Date().toLocaleTimeString()}] ${req.method} ${parsedUrl.pathname} -> ${proxyRes.statusCode}`);
+      let preview = "";
+      proxyRes.on("data", (d) => {
+        if (preview.length < 80) preview += d.toString("utf8");
+      });
+      proxyRes.on("end", () => {
+        console.log(
+          "[" + new Date().toLocaleTimeString() + "] " +
+          parsedUrl.pathname +
+          " | Sent: " + postData.toString("utf8").slice(0, 140) +
+          " -> " + proxyRes.statusCode +
+          " | Got: " + preview.replace(/\n/g, " ")
+        );
+      });
 
       setCorsHeaders(res);
       res.writeHead(proxyRes.statusCode, {
         "Content-Type": proxyRes.headers["content-type"] || "text/plain"
       });
-
       proxyRes.pipe(res);
     });
 
-    proxyReq.on("timeout", () => {
-      proxyReq.destroy();
-      console.error(`[Timeout] ${targetString}`);
-      if (!res.headersSent) {
-        res.writeHead(504, { "Content-Type": "text/plain" });
-        res.end("Gateway Timeout: Boomlings took too long to respond");
-      }
-    });
-
     proxyReq.on("error", (err) => {
-      console.error(`[Proxy Error] ${targetString}:`, err.message);
       if (!res.headersSent) {
         res.writeHead(502, { "Content-Type": "text/plain" });
-        res.end(`Bad Gateway: ${err.message}`);
+        res.end("Bad Gateway: " + err.message);
       }
     });
 
-    if (postData.length > 0) {
-      proxyReq.write(postData);
-    }
+    if (postData.length > 0) proxyReq.write(postData);
     proxyReq.end();
   });
 });
 
-// Prevent unhandled errors from crashing the server
-process.on("uncaughtException", (err) => {
-  console.error("[Uncaught Exception]:", err);
-});
-
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`✅ GD Proxy listening on http://127.0.0.1:${PORT}`);
-});
+process.on("uncaughtException", (err) => console.error(err));
+server.listen(PORT, "0.0.0.0", () => console.log("GD Proxy listening on http://127.0.0.1:" + PORT));
